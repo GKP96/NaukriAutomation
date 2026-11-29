@@ -1,0 +1,148 @@
+name: Naukri daily
+
+# Runs twice daily: ~09:00 IST (03:13 UTC) and ~15:00 IST (09:13 UTC).
+# GitHub cron is UTC-only, and scheduled runs can be delayed a bit under load,
+# so off-peak minutes (not :00/:15/:30/:45) are used to reduce queuing delay.
+# You can also trigger it by hand from the Actions tab (workflow_dispatch).
+on:
+  schedule:
+    - cron: '30 23 * * *'
+    - cron: '30 7 * * *'
+  workflow_dispatch: {}
+
+# Never let two daily runs overlap (they'd fight over the shared session).
+concurrency:
+  group: naukri-daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # xvfb lets us run Chromium *headed* on a headless runner. Naukri sits
+      # behind Akamai Bot Manager, which fingerprints headless Chromium and
+      # serves "Access Denied" instead of the login page — so headless can
+      # never work here. --with-deps usually pulls xvfb in; install it
+      # explicitly so the run doesn't depend on that.
+      - name: Install Playwright Chromium
+        run: |
+          npx playwright install --with-deps chromium
+          sudo apt-get install -y xvfb
+
+      # Persist state between daily runs. Rolling key = each run saves a fresh
+      # cache and the next run restores the newest one.
+      #   storage-state.json        — the logged-in session, so we don't re-login daily.
+      #   applied.json              — job IDs already applied to.
+      #   early-access-shared.json  — early-access roles already interest-shared.
+      #   All gitignored, so without this the runner starts blank every day
+      #   and re-processes yesterday's jobs.
+      - name: Restore Naukri session + applied history
+        uses: actions/cache@v4
+        with:
+          path: |
+            storage-state.json
+            applied.json
+            early-access-shared.json
+          key: naukri-session-${{ github.run_id }}
+          restore-keys: |
+            naukri-session-
+
+      # First run (or after the cache expires): seed the session from a secret
+      # you generate locally — see README "Seeding the session secret".
+      - name: Seed session from secret (if no cache)
+        if: ${{ hashFiles('storage-state.json') == '' }}
+        env:
+          STATE_B64: ${{ secrets.NAUKRI_STORAGE_STATE_B64 }}
+        run: |
+          if [ -n "$STATE_B64" ]; then
+            echo "$STATE_B64" | base64 -d > storage-state.json
+            echo "Seeded storage-state.json from NAUKRI_STORAGE_STATE_B64."
+          else
+            echo "::warning::No cached session and no NAUKRI_STORAGE_STATE_B64 secret set — headless login will run and will fail if Naukri asks for OTP/captcha."
+          fi
+
+      # Optional: keep your resume out of the repo by storing it as a base64
+      # secret instead of committing resume.pdf. If the secret is absent we fall
+      # back to the committed file (RESUME_PATH, default resume.pdf).
+      - name: Materialize resume from secret (optional)
+        env:
+          RESUME_PDF_B64: ${{ secrets.RESUME_PDF_B64 }}
+        run: |
+          if [ -n "$RESUME_PDF_B64" ]; then
+            echo "$RESUME_PDF_B64" | base64 -d > resume.pdf
+            echo "Wrote resume.pdf from RESUME_PDF_B64 secret."
+          else
+            echo "No RESUME_PDF_B64 secret set; using committed resume file if present."
+          fi
+
+      - name: Run resume update + auto-apply
+        env:
+          NAUKRI_EMAIL: ${{ secrets.NAUKRI_EMAIL }}
+          NAUKRI_PASSWORD: ${{ secrets.NAUKRI_PASSWORD }}
+          # Headed — required to get past Akamai. xvfb-run supplies the display.
+          HEADLESS: 'false'
+          RESUME_PATH: ${{ vars.RESUME_PATH || 'resume.pdf' }}
+          # --- Search config (set these as repository Variables; sensible
+          #     defaults live in lib.js if you leave them unset) ---
+          KEYWORDS: ${{ vars.KEYWORDS }}
+          LOCATIONS: ${{ vars.LOCATIONS }}
+          MIN_EXPERIENCE: ${{ vars.MIN_EXPERIENCE }}
+          MAX_EXPERIENCE: ${{ vars.MAX_EXPERIENCE }}
+          POSTED_WITHIN_HOURS: ${{ vars.POSTED_WITHIN_HOURS }}
+          MAX_APPLIES_PER_KEYWORD: ${{ vars.MAX_APPLIES_PER_KEYWORD }}
+          SKIP_EXTERNAL: ${{ vars.SKIP_EXTERNAL }}
+          SKIP_CHATBOT: ${{ vars.SKIP_CHATBOT }}
+          # --- Early access roles (share-interest) ---
+          EARLY_ACCESS: ${{ vars.EARLY_ACCESS }}
+          EARLY_ACCESS_MIN_SALARY_LOWER: ${{ vars.EARLY_ACCESS_MIN_SALARY_LOWER }}
+          EARLY_ACCESS_MIN_SALARY_UPPER: ${{ vars.EARLY_ACCESS_MIN_SALARY_UPPER }}
+          EARLY_ACCESS_MAX_INTERESTS: ${{ vars.EARLY_ACCESS_MAX_INTERESTS }}
+          # --- Recommended jobs (homepage "View all" -> every tab) ---
+          RECOMMENDED: ${{ vars.RECOMMENDED }}
+          RECOMMENDED_FILTER: ${{ vars.RECOMMENDED_FILTER }}
+          SKILLS: ${{ vars.SKILLS }}
+          MIN_SKILL_MATCH: ${{ vars.MIN_SKILL_MATCH }}
+          RECOMMENDED_MAX_PER_TAB: ${{ vars.RECOMMENDED_MAX_PER_TAB }}
+          # --- Chatbot profile (only used when SKIP_CHATBOT=false) ---
+          TOTAL_EXPERIENCE_YEARS: ${{ vars.TOTAL_EXPERIENCE_YEARS }}
+          NOTICE_PERIOD: ${{ vars.NOTICE_PERIOD }}
+          NOTICE_NEGOTIABLE: ${{ vars.NOTICE_NEGOTIABLE }}
+          CURRENT_CTC: ${{ vars.CURRENT_CTC }}
+          CURRENT_CTC_NUMBER: ${{ vars.CURRENT_CTC_NUMBER }}
+          EXPECTED_CTC: ${{ vars.EXPECTED_CTC }}
+          EXPECTED_CTC_NUMBER: ${{ vars.EXPECTED_CTC_NUMBER }}
+          CURRENT_LOCATION: ${{ vars.CURRENT_LOCATION }}
+          PREFERRED_LOCATIONS: ${{ vars.PREFERRED_LOCATIONS }}
+          CURRENT_DESIGNATION: ${{ vars.CURRENT_DESIGNATION }}
+          HIGHEST_EDUCATION: ${{ vars.HIGHEST_EDUCATION }}
+          DEFAULT_SKILL_EXPERIENCE_YEARS: ${{ vars.DEFAULT_SKILL_EXPERIENCE_YEARS }}
+          SKILL_EXPERIENCE_OVERRIDES: ${{ vars.SKILL_EXPERIENCE_OVERRIDES }}
+        run: xvfb-run -a --server-args="-screen 0 1366x820x24" node run.js
+
+      # Screenshots + result logs for debugging a run (downloadable from the
+      # Actions run page). Never contains your password.
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naukri-run-${{ github.run_id }}
+          path: |
+            screenshots/
+            results.csv
+            results.json
+            chatbot-log.json
+            chatbot-qa.log
+            chatbot-answers.json
+          if-no-files-found: ignore
+          retention-days: 7
